@@ -1,3 +1,4 @@
+import os
 import socket
 import threading
 import tkinter as tk
@@ -38,11 +39,27 @@ def main():
         ).start()
 
     def handle_ui_send_file(target_ip: str, file_path: str):
-        threading.Thread(
-            target=client.send_file,
-            args=(target_ip, file_path),
-            daemon=True,
-        ).start()
+        filename = os.path.basename(file_path)
+        peer_name = app.active_peer
+        app.update_idletasks()  # Garantit que la carte et sa barre sont créées avant le thread
+
+        def _worker():
+            res = client.send_file(
+                target_ip,
+                file_path,
+                on_progress=lambda p, pn=peer_name, fn=filename: app.after(
+                    0, lambda prog=p: app.update_file_progress(pn, fn, prog)
+                ),
+            )
+            ok = res.get("success", False)
+            app.after(
+                0,
+                lambda pn=peer_name, fn=filename, status=ok: app.update_file_progress(
+                    pn, fn, 1.0, verified=status
+                ),
+            )
+
+        threading.Thread(target=_worker, daemon=True).start()
 
     # Création de la fenêtre principale (thème clair)
     app = AppWindow(
@@ -66,7 +83,15 @@ def main():
         app.after(0, _update)
 
     def on_network_file(sender: str, sender_ip: str, filename: str, save_path: str, file_size: int, verified: bool):
-        size_kb = max(0.1, file_size / 1024)
+        size_str = (
+            f"{file_size / (1024 * 1024):.2f} MB"
+            if file_size >= 1024 * 1024
+            else f"{max(0.1, file_size / 1024):.1f} KB"
+        )
+        if not save_path or not os.path.exists(save_path):
+            save_path = os.path.abspath(os.path.join("downloads", filename))
+        else:
+            save_path = os.path.abspath(save_path)
 
         def _update():
             if sender not in app.peers:
@@ -75,10 +100,11 @@ def main():
             app.append_file(
                 peer_name=sender,
                 filename=filename,
-                size_str=f"{size_kb:.1f} KB",
+                size_str=size_str,
                 progress=1.0,
                 verified=verified,
                 is_me=False,
+                save_path=save_path,
             )
 
         app.after(0, _update)

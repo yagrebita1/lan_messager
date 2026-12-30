@@ -1,6 +1,8 @@
 import socket
 import struct
 import unittest
+from unittest.mock import patch
+from core.discovery import broadcast_addresses
 from cryptography.fernet import InvalidToken
 from core.crypto_utils import RoomCipher
 from core.protocol import send_frame,recv_frame,MAX_FRAME
@@ -37,6 +39,9 @@ class ProtocolTests(unittest.TestCase):
         self.assertEqual(jitter.pop(),(SILENCE,True))
         self.assertEqual(jitter.pop(),(pcm,False))
         self.assertFalse(jitter.put(1,pcm))
+    def test_discovery_without_psutil(self):
+        with patch('core.discovery.psutil', None):
+            self.assertEqual(broadcast_addresses(), ['255.255.255.255'])
     def test_windows_filename(self):
         self.assertEqual(safe_name("../test.pdf"),"test.pdf")
         for name in ("CON","NUL.txt","...","evil:stream","file."):

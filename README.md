@@ -44,6 +44,10 @@ La connexion Internet peut être coupée après l'installation des dépendances.
 
 Les wheels historiques du dépôt ne suffisent pas à installer la V2. Ne pas distribuer l'ancien EXE V1 comme V2.
 
+### Android / Termux (CLI uniquement)
+
+Sur Termux, installer `pkg install python python-cryptography`, puis lancer `python cli_pc.py` depuis la branche develop-v2. Ne pas installer psutil avec pip sur Android : la découverte utilise le broadcast limité si ce module est absent. Si le réseau ou Android bloque le broadcast, utiliser `ip ADRESSE_IP` dans la CLI. L'audio et l'interface CustomTkinter ne sont pas validés sur Android.
+
 ### Version CLI et tests
 
 ```powershell

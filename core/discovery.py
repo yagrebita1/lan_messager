@@ -4,7 +4,10 @@ import socket
 import threading
 import time
 from dataclasses import dataclass
-import psutil
+try:
+    import psutil
+except ImportError:
+    psutil = None  # Android/Termux: use limited broadcast and manual unicast.
 from .protocol import UDP_PORT, TCP_PORT, AUDIO_PORT, encode, decode, envelope, check, valid_id
 
 DISCOVERY_PORT = UDP_PORT
@@ -23,6 +26,8 @@ class Peer:
 
 def broadcast_addresses():
     addresses = {"255.255.255.255"}
+    if psutil is None:
+        return sorted(addresses)
     try:
         interfaces = psutil.net_if_addrs()
     except (OSError, psutil.Error):

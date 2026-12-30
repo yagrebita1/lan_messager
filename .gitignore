@@ -5,3 +5,11 @@ __pycache__/
 .vscode/
 *.log
 downloads/
+build/
+dist/
+*.sqlite3
+*.sqlite3-*
+*.part
+.lan_messenger_v2/
+
+wheels-v2/

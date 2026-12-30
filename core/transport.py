@@ -1,289 +1,188 @@
+"""TCP request/reply transport, streamed file transfer and remote integrity ACK."""
 import os
-import json
+import re
 import socket
-import struct
 import threading
 import time
-from core.crypto_utils import (
-    compute_sha256_file,
-    verify_file_integrity,
-    encrypt_payload,
-    decrypt_payload,
-)
+import tempfile
+from pathlib import Path
+from .protocol import (TCP_PORT, CHUNK_SIZE, MAX_FILE_SIZE, encode, decode,
+                       envelope, check, send_frame, recv_frame, valid_id)
+from .crypto_utils import compute_sha256_file
 
-HEADER_SIZE = 4          # 4 octets Big-Endian (>I) pour la taille de chaque trame
-CHUNK_SIZE = 65536       # Blocs de 64 Ko pour le transfert de fichiers
-DEFAULT_TCP_PORT = 55000
+DEFAULT_TCP_PORT=TCP_PORT
 
+def safe_name(name):
+    if not isinstance(name,str): raise ValueError("Nom de fichier invalide")
+    name=name.replace("\\","/").split("/")[-1]
+    if not name or name in (".","..") or len(name)>180 or re.search(r'[<>:"|?*\x00-\x1f]',name):
+        raise ValueError("Nom de fichier invalide")
+    if name.rstrip(" .")!=name or name.split(".")[0].upper() in {"CON","PRN","AUX","NUL",*[f"COM{i}" for i in range(1,10)],*[f"LPT{i}" for i in range(1,10)]}:
+        raise ValueError("Nom de fichier réservé")
+    return name
 
-def _recv_exact(sock: socket.socket, num_bytes: int) -> bytes:
-    """Lit exactement num_bytes depuis le socket TCP (gère la fragmentation réseau)."""
-    buffer = bytearray()
-    while len(buffer) < num_bytes:
-        packet = sock.recv(num_bytes - len(buffer))
-        if not packet:
-            raise ConnectionError("Connexion fermée prématurément par le pair.")
-        buffer.extend(packet)
-    return bytes(buffer)
+class Cancelled(Exception): pass
 
+class Transport:
+    def __init__(self,cipher,monitor,node_id,name,handler,offer,progress,completed,downloads,
+                 host="0.0.0.0",port=TCP_PORT):
+        self.cipher,self.monitor,self.node_id,self.name=cipher,monitor,node_id,name
+        self.handler,self.offer,self.progress,self.completed=handler,offer,progress,completed
+        self.downloads=Path(downloads); self.downloads.mkdir(parents=True,exist_ok=True)
+        self.host,self.port=host,port
+        self.sock=None
+        self.stop_event=threading.Event()
+        self.lock=threading.Lock()
+        self.sessions=set()
+        self.workers=set()
+        self.limit=threading.BoundedSemaphore(16)
 
-def send_frame(sock: socket.socket, raw_data: bytes, encrypt: bool = True) -> None:
-    """Encapsule les données avec un en-tête de 4 octets Big-Endian et les envoie."""
-    payload = encrypt_payload(raw_data) if encrypt else raw_data
-    header = struct.pack(">I", len(payload))
-    sock.sendall(header + payload)
+    def _send(self,sock,data,kind,addr):
+        size=send_frame(sock,self.cipher,data)
+        self.monitor.record("TCP","TX",kind,addr,size)
 
+    def _recv(self,sock,kind,addr):
+        data,size=recv_frame(sock,self.cipher)
+        self.monitor.record("TCP","RX",kind,addr,size)
+        return data
 
-def recv_frame(sock: socket.socket, decrypt: bool = True) -> bytes:
-    """Lit l'en-tête de 4 octets puis extrait exactement la trame complète."""
-    header = _recv_exact(sock, HEADER_SIZE)
-    (payload_length,) = struct.unpack(">I", header)
-    payload = _recv_exact(sock, payload_length)
-    return decrypt_payload(payload) if decrypt else payload
+    def _json_send(self,sock,item,addr):
+        self._send(sock,encode(item),item["type"],addr)
 
+    def _json_recv(self,sock,addr):
+        # Record the actual decoded application event, not a fabricated TCP flag.
+        raw,size=recv_frame(sock,self.cipher)
+        item=check(decode(raw))
+        self.monitor.record("TCP","RX",item["type"],addr,size)
+        return item
 
-class TransportServer:
-    """Serveur TCP multi-clients écoutant les messages instantanés et les fichiers entrants."""
+    def start(self):
+        sock=socket.socket(socket.AF_INET,socket.SOCK_STREAM)
+        try:
+            sock.setsockopt(socket.SOL_SOCKET,socket.SO_REUSEADDR,1)
+            sock.bind((self.host,self.port));sock.listen(16);sock.settimeout(.5)
+        except Exception:
+            sock.close();raise
+        self.sock=sock; self.port=sock.getsockname()[1]
+        self.stop_event.clear()
+        self.thread=threading.Thread(target=self._accept,daemon=True);self.thread.start()
 
-    def __init__(
-        self,
-        host: str = "0.0.0.0",
-        port: int = DEFAULT_TCP_PORT,
-        download_dir: str = "downloads",
-        on_message_received=None,
-        on_file_progress=None,
-        on_file_received=None,
-    ):
-        self.host = host
-        self.port = port
-        self.download_dir = download_dir
-        self.on_message_received = on_message_received
-        self.on_file_progress = on_file_progress
-        self.on_file_received = on_file_received
+    def _accept(self):
+        while not self.stop_event.is_set():
+            try: sock,addr=self.sock.accept()
+            except socket.timeout: continue
+            except OSError: break
+            if not self.limit.acquire(False): sock.close();continue
+            sock.settimeout(15)
+            with self.lock:
+                self.sessions.add(sock)
+                worker=threading.Thread(target=self._serve,args=(sock,addr),daemon=True)
+                self.workers.add(worker)
+            worker.start()
 
-        os.makedirs(self.download_dir, exist_ok=True)
-        self._server_socket = None
-        self._running = False
-        self._thread = None
+    def _serve(self,sock,addr):
+        try:
+            with sock:
+                item=self._json_recv(sock,addr)
+                if item.get("target")!=self.node_id or not valid_id(item.get("sender")):
+                    raise ValueError("Destinataire ou identité invalide")
+                if item["type"]=="FILE_OFFER":
+                    self._receive_file(sock,item,addr)
+                else:
+                    result=self.handler(item,addr)
+                    self._json_send(sock,envelope("ACK",ref=item["id"],ok=True,**(result or {})),addr)
+        except Exception as exc:
+            self.monitor.record("TCP","ERR",str(exc),addr)
+        finally:
+            with self.lock:
+                self.sessions.discard(sock)
+                self.workers.discard(threading.current_thread())
+            self.limit.release()
 
-    def start(self) -> None:
-        """Démarre l'écoute TCP en arrière-plan (thread daemon)."""
-        if self._running:
+    def _connect(self,peer,timeout=15):
+        return socket.create_connection((peer.ip,peer.tcp_port),timeout=timeout)
+
+    def request(self,peer,item,timeout=15):
+        item={**item,"sender":self.node_id,"sender_name":self.name,"target":peer.id}
+        addr=(peer.ip,peer.tcp_port)
+        with self._connect(peer,timeout=timeout) as sock:
+            self._json_send(sock,item,addr)
+            response=self._json_recv(sock,addr)
+            if response["type"]!="ACK" or response.get("ref")!=item["id"] or response.get("ok") is not True:
+                raise ConnectionError("Accusé de réception invalide")
+            return response
+
+    def _receive_file(self,sock,item,addr):
+        mid=item["id"]
+        name=safe_name(item.get("filename"))
+        size=item.get("size")
+        digest=item.get("sha256")
+        if type(size) is not int or not 0<=size<=MAX_FILE_SIZE or not isinstance(digest,str) or not re.fullmatch("[a-f0-9]{64}",digest):
+            raise ValueError("Métadonnées de fichier invalides")
+        if not self.offer(item,addr):
+            self._json_send(sock,envelope("FILE_DECISION",ref=mid,accepted=False),addr)
             return
-        self._server_socket = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        self._server_socket.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        self._server_socket.bind((self.host, self.port))
-        self._server_socket.listen(10)
-        self._running = True
-
-        self._thread = threading.Thread(target=self._accept_loop, daemon=True)
-        self._thread.start()
-        print(f"[TransportServer] En écoute sur {self.host}:{self.port}")
-
-    def stop(self) -> None:
-        """Arrête proprement le serveur TCP."""
-        self._running = False
-        if self._server_socket:
-            try:
-                self._server_socket.close()
-            except OSError:
-                pass
-
-    def _accept_loop(self) -> None:
-        while self._running:
-            try:
-                client_sock, addr = self._server_socket.accept()
-                threading.Thread(
-                    target=self._handle_client,
-                    args=(client_sock, addr[0]),
-                    daemon=True,
-                ).start()
-            except OSError:
-                break
-
-    def _handle_client(self, client_sock: socket.socket, sender_ip: str) -> None:
+        self._json_send(sock,envelope("FILE_DECISION",ref=mid,accepted=True),addr)
+        final=self.downloads/f"{mid[:12]}_{envelope('FILE')['id'][:8]}_{name}"
+        temp=None
+        received=0;start=time.monotonic()
         try:
-            with client_sock:
-                # 1. Lecture de la trame d'en-tête JSON (métadonnées du message ou du fichier)
-                meta_bytes = recv_frame(client_sock)
-                meta = json.loads(meta_bytes.decode("utf-8"))
-                msg_type = meta.get("type")
+            with tempfile.NamedTemporaryFile(dir=self.downloads,prefix=f".{mid}-",suffix=".part",delete=False) as stream:
+                temp=Path(stream.name)
+                while received<size:
+                    block=self._recv(sock,"FILE_CHUNK",addr)
+                    if not 0<len(block)<=min(CHUNK_SIZE,size-received): raise ValueError("Bloc invalide")
+                    stream.write(block);received+=len(block)
+                    self.progress(mid,name,received,size,start,"RX")
+            if received!=size or compute_sha256_file(temp)!=digest:
+                raise ValueError("SHA-256 différent ou taille incorrecte")
+            os.replace(temp,final)
+            self.completed(item,str(final),True)
+            self._json_send(sock,envelope("FILE_RESULT",ref=mid,ok=True,sha256=digest),addr)
+        except Exception as exc:
+            if temp is not None:temp.unlink(missing_ok=True)
+            self.completed(item,"",False)
+            try: self._json_send(sock,envelope("FILE_RESULT",ref=mid,ok=False,error=str(exc)),addr)
+            except OSError: pass
+            raise
 
-                if msg_type == "chat_message":
-                    if self.on_message_received:
-                        self.on_message_received(meta, sender_ip)
-                    else:
-                        print(f"\n[{meta.get('sender', sender_ip)}] : {meta.get('content')}")
+    def send_file(self,peer,path,mid,cancel):
+        name=safe_name(Path(path).name)
+        size=os.path.getsize(path)
+        if size>MAX_FILE_SIZE: raise ValueError("Limite : 512 Mio")
+        digest=compute_sha256_file(path)
+        if cancel.is_set(): raise Cancelled("Annulé")
+        addr=(peer.ip,peer.tcp_port)
+        item=envelope("FILE_OFFER",id=mid,sender=self.node_id,sender_name=self.name,target=peer.id,
+                      filename=name,size=size,sha256=digest)
+        with self._connect(peer,timeout=70) as sock:
+            self._json_send(sock,item,addr)
+            decision=self._json_recv(sock,addr)
+            if decision["type"]!="FILE_DECISION" or decision.get("ref")!=mid or decision.get("accepted") is not True:
+                raise Cancelled("Refusé ou demande expirée")
+            sock.settimeout(15)
+            start=time.monotonic();sent=0
+            with open(path,"rb") as stream:
+                while True:
+                    if cancel.is_set(): raise Cancelled("Annulé")
+                    block=stream.read(CHUNK_SIZE)
+                    if not block: break
+                    self._send(sock,block,"FILE_CHUNK",addr);sent+=len(block)
+                    self.progress(mid,name,sent,size,start,"TX")
+            result=self._json_recv(sock,addr)
+            if result["type"]!="FILE_RESULT" or result.get("ref")!=mid or result.get("ok") is not True or result.get("sha256")!=digest:
+                raise IOError("Le destinataire n'a pas confirmé l'intégrité")
+            self.progress(mid,name,size,size,start,"TX")
+            return digest
 
-                elif msg_type == "file_transfer":
-                    self._receive_file_stream(client_sock, meta, sender_ip)
-
-        except Exception as e:
-            print(f"[TransportServer] Erreur avec {sender_ip} : {e}")
-
-    def _receive_file_stream(
-        self, client_sock: socket.socket, meta: dict, sender_ip: str
-    ) -> None:
-        """Reçoit un fichier bloc par bloc et valide son empreinte SHA-256."""
-        sender = meta.get("sender", sender_ip)
-        filename = os.path.basename(meta.get("filename", "fichier_recu.bin"))
-        file_size = int(meta.get("file_size", 0))
-        expected_sha256 = meta.get("sha256", "")
-
-        save_path = os.path.join(self.download_dir, filename)
-        # Évite d'écraser un fichier existant portant le même nom
-        if os.path.exists(save_path):
-            base, ext = os.path.splitext(filename)
-            save_path = os.path.join(self.download_dir, f"{base}_{int(time.time())}{ext}")
-
-        received_bytes = 0
-        with open(save_path, "wb") as f:
-            while received_bytes < file_size:
-                chunk = recv_frame(client_sock)
-                if not chunk:
-                    break
-                f.write(chunk)
-                received_bytes += len(chunk)
-
-                if self.on_file_progress and file_size > 0:
-                    progress = min(1.0, received_bytes / file_size)
-                    self.on_file_progress(sender, filename, progress)
-
-        # Contrôle final d'intégrité SHA-256
-        verified = verify_file_integrity(save_path, expected_sha256)
-
-        if self.on_file_received:
-            self.on_file_received(
-                sender=sender,
-                sender_ip=sender_ip,
-                filename=filename,
-                save_path=save_path,
-                file_size=file_size,
-                verified=verified,
-            )
-        else:
-            status = "VÉRIFIÉ SHA-256" if verified else "CORROMPU (SHA-256 invalide)"
-            print(f"\n[Fichier reçu de {sender}] {filename} ({file_size} octets) -> {status}")
-
-
-class TransportClient:
-    """Client TCP chargé d'envoyer des messages et des fichiers découpés en blocs."""
-
-    def __init__(self, sender_name: str = "yagrebita", port: int = DEFAULT_TCP_PORT):
-        self.sender_name = sender_name
-        self.port = port
-
-    def send_message(self, target_ip: str, content: str, recipient: str = "") -> bool:
-        """Envoie un message texte instantané à l'adresse IP cible."""
-        payload = {
-            "type": "chat_message",
-            "sender": self.sender_name,
-            "recipient": recipient,
-            "content": content,
-            "timestamp": time.time(),
-        }
-        try:
-            with socket.create_connection((target_ip, self.port), timeout=5.0) as sock:
-                send_frame(sock, json.dumps(payload).encode("utf-8"))
-            return True
-        except Exception as e:
-            print(f"[TransportClient] Échec d'envoi du message vers {target_ip} : {e}")
-            return False
-
-    def send_file(
-        self,
-        target_ip: str,
-        file_path: str,
-        recipient: str = "",
-        on_progress=None,
-    ) -> dict:
-        """
-        Découpe un fichier en blocs de 64 Ko, calcule son SHA-256 et l'envoie via TCP.
-        Retourne un dictionnaire avec le statut et l'empreinte SHA-256.
-        """
-        if not os.path.isfile(file_path):
-            raise FileNotFoundError(f"Fichier introuvable : {file_path}")
-
-        filename = os.path.basename(file_path)
-        file_size = os.path.getsize(file_path)
-        sha256_hash = compute_sha256_file(file_path)
-
-        meta = {
-            "type": "file_transfer",
-            "sender": self.sender_name,
-            "recipient": recipient,
-            "filename": filename,
-            "file_size": file_size,
-            "sha256": sha256_hash,
-            "timestamp": time.time(),
-        }
-
-        try:
-            with socket.create_connection((target_ip, self.port), timeout=10.0) as sock:
-                # 1. Envoi des métadonnées + empreinte SHA-256
-                send_frame(sock, json.dumps(meta).encode("utf-8"))
-
-                # 2. Envoi du fichier bloc par bloc (64 Ko)
-                sent_bytes = 0
-                with open(file_path, "rb") as f:
-                    while True:
-                        chunk = f.read(CHUNK_SIZE)
-                        if not chunk:
-                            break
-                        send_frame(sock, chunk)
-                        sent_bytes += len(chunk)
-
-                        if on_progress and file_size > 0:
-                            on_progress(min(1.0, sent_bytes / file_size))
-
-            return {
-                "success": True,
-                "filename": filename,
-                "file_size": file_size,
-                "sha256": sha256_hash,
-            }
-        except Exception as e:
-            print(f"[TransportClient] Échec du transfert de fichier vers {target_ip} : {e}")
-            return {"success": False, "error": str(e)}
-
-
-# ==========================================================
-# MODE TEST INTERACTIF (Messages + Fichiers sur 2 PC ou local)
-# ==========================================================
-if __name__ == "__main__":
-    print("=== TEST MOTEUR TRANSPORT TCP + SHA-256 ===")
-    pseudo = input("Votre pseudo (ex: yagrebita) : ").strip() or "yagrebita"
-    port = int(input("Port d'écoute (défaut 5000) : ").strip() or "5000")
-
-    server = TransportServer(port=port)
-    server.start()
-
-    client = TransportClient(sender_name=pseudo, port=port)
-    print("\nCommandes disponibles :")
-    print("  1. Envoyer un message texte")
-    print("  2. Envoyer un fichier (avec vérification SHA-256)")
-    print("  3. Quitter\n")
-
-    try:
-        while True:
-            choix = input("Choix (1/2/3) > ").strip()
-            if choix == "1":
-                ip = input("IP destinataire (ex: 127.0.0.1) : ").strip() or "127.0.0.1"
-                msg = input("Message : ")
-                if client.send_message(ip, msg):
-                    print("✔ Message envoyé.")
-            elif choix == "2":
-                ip = input("IP destinataire (ex: 127.0.0.1) : ").strip() or "127.0.0.1"
-                chemin = input("Chemin du fichier (ex: maquette.jpg) : ").strip()
-                res = client.send_file(
-                    ip,
-                    chemin,
-                    on_progress=lambda p: print(f"\rProgression : {int(p * 100)}%", end=""),
-                )
-                print()
-                if res.get("success"):
-                    print(f"✔ Fichier envoyé ! SHA-256 : {res['sha256']}")
-            elif choix == "3":
-                break
-    finally:
-        server.stop()
+    def stop(self):
+        if not self.sock:return
+        self.stop_event.set();self.sock.close()
+        with self.lock: sessions=list(self.sessions);workers=list(self.workers)
+        for sock in sessions:
+            try:sock.shutdown(socket.SHUT_RDWR)
+            except OSError:pass
+            sock.close()
+        self.thread.join(timeout=1)
+        for worker in workers:worker.join(timeout=.5)
+        self.sock=None
